@@ -33,8 +33,11 @@ app = FastAPI(title="RAG SQL API")
 JSON_PATH = os.getenv("CATALOG_JSON_PATH", "main_file.json")
 CORS_ORIGINS = os.getenv("CORS_ORIGINS", "http://localhost:5173")
 TABLE_APP_BASE_URL = os.getenv("TABLE_APP_BASE_URL", "http://localhost:5173")
-
+DATA_FRESHNESS = os.getenv("DATA_FRESHNESS")
 DEFAULT_CATALOG = os.getenv("DEFAULT_CATALOG")
+DATA_QUALITY = os.getenv("DATA_QUALITY")
+DATA_PROFILING = os.getenv("DATA_PROFILING")
+DATA_DOCUMENTATION=os.getenv("DATA_DOCUMENTATION")
 PREFERRED_SCHEMAS: List[str] = [
     s.strip().lower() for s in os.getenv("PREFERRED_SCHEMAS", "").split(",") if s.strip()
 ]
@@ -71,8 +74,10 @@ def _normalize_base_url(url: Optional[str]) -> Optional[str]:
 
 
 TABLE_APP_BASE_URL = _normalize_base_url(TABLE_APP_BASE_URL)
-
-
+DATA_FRESHNESS = _normalize_base_url(DATA_FRESHNESS)
+DATA_QUALITY =  _normalize_base_url(DATA_QUALITY)
+DATA_PROFILING = _normalize_base_url(DATA_PROFILING)
+DATA_DOCUMENTATION = _normalize_base_url(DATA_DOCUMENTATION)
 # ----------------------------
 # STARTUP
 # ----------------------------
@@ -137,7 +142,7 @@ def _get_attr(obj: Any, key: str, default=None):
 def _entry_to_plain_dict(entry: Any) -> dict:
     catalog = _get_attr(entry, "catalog")
     schema = _get_attr(entry, "schema")
-    name = _get_attr(entry, "name") or _get_attr(entry, "table") or _get_attr(entry, "id")
+    name = _get_attr(entry, "name") or _get_attr(entry, "table") or _get_attr(entry, "id") or _get_attr(entry,"table_name")
     display_name = _get_attr(entry, "display_name") or name
     description = _get_attr(entry, "description")
     columns = _get_attr(entry, "columns") or []
@@ -154,6 +159,8 @@ def _entry_to_plain_dict(entry: Any) -> dict:
     }
 
 
+
+
 def _fqn(catalog: Optional[str], schema: Optional[str], name: str) -> str:
     return ".".join([p for p in [catalog, schema, name] if p])
 
@@ -162,11 +169,9 @@ def _slugify_fqn(fqn: str) -> str:
     return quote(fqn, safe="._")
 
 
-def _link(base_url: Optional[str], slug: str, action: str) -> str:
-    path = f"/{action}"
-    query = f"table={slug}"
-    return f"{base_url}{path}?{query}" if base_url else f"{path}?{query}"
-
+def _link(base_url: str, slug: str) -> str:
+    base_url = base_url.rstrip("/")
+    return f"{base_url}/{slug}"
 
 def _split_ident(raw: str) -> Tuple[Optional[str], Optional[str], str]:
     if not raw:
@@ -180,6 +185,24 @@ def _split_ident(raw: str) -> Tuple[Optional[str], Optional[str], str]:
     if len(parts) == 2:
         return (None, parts[0], parts[1])
     return (parts[-3], parts[-2], parts[-1])
+
+def _freshness_link(base_url: Optional[str], slug: str) -> Optional[str]:
+    if not base_url:
+        return None
+    base_url = base_url.rstrip("/")
+    return f"{base_url}/{slug}"
+
+def _Quality_link(base_url: Optional[str], slug: str) -> Optional[str]:
+    if not base_url:
+        return None
+    base_url = base_url.rstrip("/")
+    return f"{base_url}/{slug}"
+
+def _Profile_link(base_url: Optional[str], slug: str) -> Optional[str]:
+    if not base_url:
+        return None
+    base_url = base_url.rstrip("/")
+    return f"{base_url}/{slug}"
 
 
 def extract_tables_from_sql(sql: str) -> List[str]:
@@ -277,10 +300,11 @@ def resolve_tables_used(raw_tables: List[str]) -> List[dict]:
         slug = _slugify_fqn(fqn)
 
         links = [
-            {"rel": "explore", "title": "Explore", "href": _link(TABLE_APP_BASE_URL, slug, "explore")},
-            {"rel": "preview", "title": "Preview", "href": _link(TABLE_APP_BASE_URL, slug, "preview")},
-            {"rel": "lineage", "title": "Lineage", "href": _link(TABLE_APP_BASE_URL, slug, "lineage")},
-            {"rel": "monitor", "title": "Monitor", "href": _link(TABLE_APP_BASE_URL, slug, "monitor")},
+            {"rel": "profiling", "title": "profiling", "href": _Profile_link(DATA_PROFILING, slug)},
+            {"rel": "quality", "title": "quality", "href": _Quality_link(DATA_QUALITY, slug)},
+            {"rel": "lineage", "title": "Lineage", "href": _link(TABLE_APP_BASE_URL, slug)},
+            {"rel": "freshness", "title": "freshness", "href": _freshness_link(DATA_FRESHNESS, slug)},
+            {"rel": "autodoc", "title": "autodoc", "href": _link(DATA_DOCUMENTATION, slug)}
         ]
 
         out.append({
@@ -381,7 +405,9 @@ def query(req: QueryRequest):
     except Exception as e:
         log.exception("Query failed")
         raise HTTPException(status_code=500, detail=str(e))
-    print(result.get("allowed_tables"))
+    # print("these tables are allowed",result.get("allowed_tables"))
+    # print("Intent is this:",result.get("intent"))
+    # print(result.get("intent"))
     # -----------------------------------
     # SQL (may be empty for metadata)
     # -----------------------------------
@@ -392,6 +418,7 @@ def query(req: QueryRequest):
     # TABLE RESOLUTION (metadata+SQL)
     # -----------------------------------
     raw_tables = result.get("allowed_tables")
+    print(f"these are the tables:{raw_tables}")
 
     # fallback: parse SQL if needed
     if not raw_tables:
@@ -413,10 +440,11 @@ def query(req: QueryRequest):
                 fqn = _fqn(ed["catalog"], ed["schema"], ed["name"])
                 slug = _slugify_fqn(fqn)
                 links = [
-                    {"rel": "explore", "title": "Explore", "href": _link(TABLE_APP_BASE_URL, slug, "explore")},
-                    {"rel": "preview", "title": "Preview", "href": _link(TABLE_APP_BASE_URL, slug, "preview")},
-                    {"rel": "lineage", "title": "Lineage", "href": _link(TABLE_APP_BASE_URL, slug, "lineage")},
-                    {"rel": "monitor", "title": "Monitor", "href": _link(TABLE_APP_BASE_URL, slug, "monitor")},
+                    {"rel": "profiling", "title": "profiling", "href": _Profile_link(DATA_PROFILING, slug)},
+                    {"rel": "quality", "title": "quality", "href": _Quality_link(DATA_QUALITY, slug)},
+                    {"rel": "lineage", "title": "Lineage", "href": _link(TABLE_APP_BASE_URL, slug)},
+                    {"rel": "freshness", "title": "freshness", "href": _freshness_link(DATA_FRESHNESS, slug)},
+                    {"rel": "autodoc", "title": "autodoc", "href": _freshness_link(DATA_DOCUMENTATION, slug)},
                 ]
                 tables_used_payload.append({
                     "id": ed["id"] or fqn,
@@ -443,7 +471,7 @@ def query(req: QueryRequest):
                 "unresolved_tables": unresolved_tables
             }
         )
-
+    # print(tables_used_payload)
     # -----------------------------------
     # RESPONSE (supports both SQL + metadata)
     # -----------------------------------

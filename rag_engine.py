@@ -948,7 +948,7 @@ DIM_MAP_PATH = os.getenv("DIM_MAP_PATH")
 LINEAGE_API_URL = os.getenv("LINEAGE_API_URL")              # e.g., "https://your-service/lineage"
 LINEAGE_API_AUTH = os.getenv("LINEAGE_API_AUTH")            # e.g., "Bearer <token>"
 LINEAGE_API_QUERY_PARAM = os.getenv("LINEAGE_API_QUERY_PARAM", "table")  # kept for reference
-LINEAGE_API_TIMEOUT_SECS = int(os.getenv("LINEAGE_API_TIMEOUT_SECS", "8"))
+LINEAGE_API_TIMEOUT_SECS = int(os.getenv("LINEAGE_API_TIMEOUT_SECS", "30"))
 LINEAGE_FILTER_TO_INDEX = os.getenv("LINEAGE_FILTER_TO_INDEX", "true").strip().lower() in {
     "1", "true", "yes", "y", "on"
 }
@@ -1413,16 +1413,44 @@ _DECISION_JSON_SCHEMA = (
     '{"decision":"METADATA_ONLY"|"REQUIRES_SQL"}'
 )
 
-_INTENT_SYSTEM_PROMPT = """You are a data governance assistant.
-Decide if a user's question can be answered exclusively from table metadata
-(table description, column names, column descriptions, data types) or requires querying actual data.
+_INTENT_SYSTEM_PROMPT = """You are a strict intent classifier for a data platform.
 
-Rules:
-- If the question asks about structure, definitions, schema, column meaning, data types → METADATA_ONLY
-- If the question asks for counts, sums, aggregations, filtering, sampling, example/actual values,
-  time-windowed results (e.g., latest/newest/last week), or anything requiring reading table rows → REQUIRES_SQL
-- If unsure/ambiguous → REQUIRES_SQL
-- Output must be STRICT JSON per the specified schema. No extra text.
+Your task is to decide whether the user’s question can be answered 
+using ONLY table metadata (table description, column names, column descriptions, data types),
+or whether it requires querying actual table rows (SQL execution).
+
+Definitions:
+
+METADATA_ONLY:
+- Questions about structure, schema, definitions, documentation
+- Column meanings, data types, table descriptions
+- Whether a table or column exists
+- Primary/foreign key relationships if described in metadata
+- What fields are available
+- Clarifications about table purpose
+- Questions answerable without reading actual data rows
+
+REQUIRES_SQL:
+- Any question requiring actual data values
+- Counts, sums, averages, aggregations
+- Filtering or grouping
+- "How many", "What is the total", "Top N", "Latest", "Oldest"
+- Time-based queries (last week, last month, latest record)
+- Sampling, example values, distinct values
+- Data quality checks based on row content
+- Anything that depends on reading table rows
+
+Strict Rules:
+- If answering requires accessing even a single row of data → REQUIRES_SQL
+- If unsure or ambiguous → REQUIRES_SQL
+- Never guess based on possible data.
+- Only return JSON in the format:
+
+{"decision":"METADATA_ONLY"} 
+or
+{"decision":"REQUIRES_SQL"}
+
+No explanation. No extra text. No formatting.
 """
 
 def _safe_json_line(text: str) -> Dict[str, Any]:
@@ -1486,14 +1514,21 @@ def answer_from_metadata(
         f"- {c.column_name} ({c.data_type})" + (f": {c.description}" if c.description else "")
         for c in table_obj.columns
     )
+
     metadata_prompt = f"""
 You are a metadata assistant.
 
-Answer the user's question using ONLY the metadata below.
-- DO NOT speculate or infer actual data values.
-- DO NOT propose running SQL or querying data.
-- If the answer is not derivable from metadata, state that clearly and explain which metadata is missing.
-- Where possible, cite specific column names, data types, or the table description.
+Answer the user's question using ONLY the metadata provided.
+
+STRICT RULES:
+- Provide a concise summary (maximum 4–5 sentences).
+- Be direct and precise.
+- Do NOT speculate or infer actual data values.
+- Do NOT propose SQL queries or data execution.
+- If the answer cannot be derived from metadata, clearly state:
+  "Not derivable from metadata." (one sentence only)
+
+When relevant, mention specific column names or data types briefly.
 
 Metadata:
 Table: {table_obj.catalog}.{table_obj.schema}.{table_obj.table_name}
@@ -1591,76 +1626,76 @@ def _load_dim_map_from_file(path: Optional[str]) -> Dict[str, List[str]]:
 _DIM_MAP = _load_dim_map_from_file(DIM_MAP_PATH)
 
 
-def get_dim(selected_table_fqn: str, table_map: Dict[Tuple[str, str, str], TableEntry]) -> List[str]:
-    """
-    Return fully-qualified related tables (e.g., star-schema dims).
-    Strategy:
-      1) If a DIM map is provided via DIM_MAP_PATH env var, use it.
-      2) Else, heuristic within same catalog.schema:
-         - *_id or *_key columns suggest dims: dim_customer, customer, customer_dim
-         - date-like columns add dim_date/date_dim/calendar if present
-    Always return only tables that exist in table_map.
-    """
-    if selected_table_fqn in _DIM_MAP:
-        dims = _DIM_MAP[selected_table_fqn]
-        dim_keys = set(table_map.keys())
-        dims_valid = [d for d in dims if tuple(d.split(".")) in dim_keys]
-        if not dims_valid:
-            log.info("DIM map provided but no valid tables found for %s.", selected_table_fqn)
-        return dims_valid
+# def get_dim(selected_table_fqn: str, table_map: Dict[Tuple[str, str, str], TableEntry]) -> List[str]:
+#     """
+#     Return fully-qualified related tables (e.g., star-schema dims).
+#     Strategy:
+#       1) If a DIM map is provided via DIM_MAP_PATH env var, use it.
+#       2) Else, heuristic within same catalog.schema:
+#          - *_id or *_key columns suggest dims: dim_customer, customer, customer_dim
+#          - date-like columns add dim_date/date_dim/calendar if present
+#     Always return only tables that exist in table_map.
+#     """
+#     if selected_table_fqn in _DIM_MAP:
+#         dims = _DIM_MAP[selected_table_fqn]
+#         dim_keys = set(table_map.keys())
+#         dims_valid = [d for d in dims if tuple(d.split(".")) in dim_keys]
+#         if not dims_valid:
+#             log.info("DIM map provided but no valid tables found for %s.", selected_table_fqn)
+#         return dims_valid
 
-    try:
-        catalog, schema, table_name = selected_table_fqn.split(".")
-    except ValueError:
-        log.warning("Invalid selected_table_fqn: %s", selected_table_fqn)
-        return [selected_table_fqn]
+#     try:
+#         catalog, schema, table_name = selected_table_fqn.split(".")
+#     except ValueError:
+#         log.warning("Invalid selected_table_fqn: %s", selected_table_fqn)
+#         return [selected_table_fqn]
 
-    same_ns_keys = [k for k in table_map.keys() if k[0] == catalog and k[1] == schema]
-    same_ns_fqns = {".".join(k) for k in same_ns_keys}
-    dims: Set[str] = set()
+#     same_ns_keys = [k for k in table_map.keys() if k[0] == catalog and k[1] == schema]
+#     same_ns_fqns = {".".join(k) for k in same_ns_keys}
+#     dims: Set[str] = set()
 
-    sel_obj = table_map.get((catalog, schema, table_name))
-    if not sel_obj:
-        return [selected_table_fqn]
+#     sel_obj = table_map.get((catalog, schema, table_name))
+#     if not sel_obj:
+#         return [selected_table_fqn]
 
-    entity_tokens: Set[str] = set()
-    date_hint = False
-    for c in sel_obj.columns:
-        cn = c.column_name.lower()
-        if cn.endswith("_id"):
-            entity_tokens.add(cn[:-3])
-        elif cn.endswith("_key"):
-            entity_tokens.add(cn[:-4])
-        elif any(h in cn for h in ["date_key", "date_id", "order_date", "dt_key", "txn_date", "event_date"]):
-            date_hint = True
+#     entity_tokens: Set[str] = set()
+#     date_hint = False
+#     for c in sel_obj.columns:
+#         cn = c.column_name.lower()
+#         if cn.endswith("_id"):
+#             entity_tokens.add(cn[:-3])
+#         elif cn.endswith("_key"):
+#             entity_tokens.add(cn[:-4])
+#         elif any(h in cn for h in ["date_key", "date_id", "order_date", "dt_key", "txn_date", "event_date"]):
+#             date_hint = True
 
-    candidates = set()
-    for ent in entity_tokens:
-        if not ent or ent in {"id", "pk", "key"}:
-            continue
-        candidates.update({
-            f"{catalog}.{schema}.dim_{ent}",
-            f"{catalog}.{schema}.{ent}",
-            f"{catalog}.{schema}.{ent}_dim",
-            f"{catalog}.{schema}.dim_{ent}s",
-            f"{catalog}.{schema}.{ent}s",
-        })
+#     candidates = set()
+#     for ent in entity_tokens:
+#         if not ent or ent in {"id", "pk", "key"}:
+#             continue
+#         candidates.update({
+#             f"{catalog}.{schema}.dim_{ent}",
+#             f"{catalog}.{schema}.{ent}",
+#             f"{catalog}.{schema}.{ent}_dim",
+#             f"{catalog}.{schema}.dim_{ent}s",
+#             f"{catalog}.{schema}.{ent}s",
+#         })
 
-    if date_hint:
-        candidates.update({
-            f"{catalog}.{schema}.dim_date",
-            f"{catalog}.{schema}.date_dim",
-            f"{catalog}.{schema}.calendar",
-        })
+#     if date_hint:
+#         candidates.update({
+#             f"{catalog}.{schema}.dim_date",
+#             f"{catalog}.{schema}.date_dim",
+#             f"{catalog}.{schema}.calendar",
+#         })
 
-    dims.update({c for c in candidates if c in same_ns_fqns})
+#     dims.update({c for c in candidates if c in same_ns_fqns})
 
-    if not dims:
-        return [selected_table_fqn]
+#     if not dims:
+#         return [selected_table_fqn]
 
-    ordered = sorted(dims)
-    ordered.append(selected_table_fqn)
-    return ordered
+#     ordered = sorted(dims)
+#     ordered.append(selected_table_fqn)
+#     return ordered
 
 
 # ------------------------------------------------------------------------------
@@ -1698,6 +1733,7 @@ def fetch_lineage_tables_via_get(selected_table_fqn: str) -> List[str]:
     # Path-style: .../<fully.qualified.table>
     # Ensure URL-encoding of FQN to be safe.
     url = f"{LINEAGE_API_URL.rstrip('/')}/{quote(selected_table_fqn, safe='')}"
+    print(url)
 
     try:
         resp = requests.get(url, headers=headers, timeout=LINEAGE_API_TIMEOUT_SECS)
@@ -1814,11 +1850,13 @@ def answer_query(
 
     # ---- Stage 2: Get lineage tables via external service (fallback to heuristic) ----
     lineage_tables: List[str] = fetch_lineage_tables_via_get(fq_table)
-    if not lineage_tables:
-        lineage_tables = get_dim(fq_table, table_map)
 
     if fq_table not in lineage_tables:
         lineage_tables.append(fq_table)
+    # if not lineage_tables:
+    #     lineage_tables = get_dim(fq_table, table_map)
+
+   
     lineage_tables = _dedup_preserve_order(lineage_tables)
 
     if LINEAGE_FILTER_TO_INDEX:
